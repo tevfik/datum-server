@@ -11,6 +11,7 @@ export default function SSOApps() {
     const [newName, setNewName] = useState("");
     const [newRoles, setNewRoles] = useState("admin");
     const [newEmails, setNewEmails] = useState("");
+    const [newRedirectURI, setNewRedirectURI] = useState("");
     const [creationResult, setCreationResult] = useState<{client_id: string, client_secret: string} | null>(null);
 
     const handleCreate = async (e: React.FormEvent) => {
@@ -23,7 +24,8 @@ export default function SSOApps() {
             const result = await createClient.mutateAsync({
                 name: newName,
                 allowed_roles: roles,
-                allowed_emails: emails
+                allowed_emails: emails,
+                redirect_uri: newRedirectURI.trim()
             });
             setCreationResult({
                 client_id: result.client_id,
@@ -32,6 +34,7 @@ export default function SSOApps() {
             setNewName("");
             setNewRoles("admin");
             setNewEmails("");
+            setNewRedirectURI("");
             // We don't close the modal immediately so the user can see the secret
         } catch (error) {
             alert("Failed to create client: " + error);
@@ -138,6 +141,11 @@ export default function SSOApps() {
                                             <Users className="h-3 w-3" /> Emails: {client.allowed_emails.join(", ")}
                                         </span>
                                     )}
+                                    {client.redirect_uri && (
+                                        <span className="flex items-center gap-1 bg-emerald-500/10 text-emerald-400 px-1.5 py-0.5 rounded">
+                                            Redirect: {client.redirect_uri}
+                                        </span>
+                                    )}
                                     {(!client.allowed_roles?.length && !client.allowed_emails?.length) && (
                                         <span className="text-yellow-500">Public (No Restrictions)</span>
                                     )}
@@ -227,6 +235,17 @@ export default function SSOApps() {
                                         onChange={e => setNewEmails(e.target.value)}
                                     />
                                     <p className="text-xs text-muted-foreground mt-1">Leave empty to only check roles.</p>
+                                </div>
+                                <div>
+                                    <label className="text-sm font-medium">Redirect URI (OAuth2 / OIDC)</label>
+                                    <input
+                                        type="text"
+                                        placeholder="https://app.example.com/sso/callback"
+                                        className="mt-1 w-full rounded-md border bg-background px-3 py-2 text-sm focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                                        value={newRedirectURI}
+                                        onChange={e => setNewRedirectURI(e.target.value)}
+                                    />
+                                    <p className="text-xs text-muted-foreground mt-1">Optional. Required for OAuth2 authorization code flow.</p>
                                 </div>
                                 <div className="flex justify-end gap-2 mt-6">
                                     <button

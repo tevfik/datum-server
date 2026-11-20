@@ -7,6 +7,7 @@ export interface SSOCLient {
     status: string;
     allowed_roles: string[];
     allowed_emails: string[];
+    redirect_uri?: string;
     created_at: string;
 }
 
@@ -14,6 +15,7 @@ export interface CreateSSOClientRequest {
     name: string;
     allowed_roles: string[];
     allowed_emails: string[];
+    redirect_uri?: string;
 }
 
 export function useSSOClients() {
