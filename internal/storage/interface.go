@@ -87,7 +87,7 @@ type Provider interface {
 	ValidateAuthClient(clientID, clientSecret string) (scopes string, err error)
 	GetAuthClientRolesAndEmails(appName string) (allowedRoles string, allowedEmails string, err error)
 	ListAuthClients() ([]map[string]interface{}, error)
-	CreateAuthClient(name, clientID, clientSecret, creatorEmail string, roles []string, emails []string) error
+	CreateAuthClient(name, clientID, clientSecret, creatorEmail string, roles []string, emails []string, redirectURI string) error
 	DeleteAuthClient(name string) (bool, error)
 
 	// System Operations

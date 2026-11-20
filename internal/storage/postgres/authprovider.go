@@ -33,7 +33,7 @@ func (s *PostgresStore) GetAuthClientRolesAndEmails(appName string) (string, str
 
 // ListAuthClients retrieves all registered SSO clients.
 func (s *PostgresStore) ListAuthClients() ([]map[string]interface{}, error) {
-	query := "SELECT name, client_id, status, allowed_roles, allowed_emails, created_at FROM auth_clients ORDER BY created_at DESC"
+	query := "SELECT name, client_id, status, allowed_roles, allowed_emails, created_at, COALESCE(redirect_uri, '') FROM auth_clients ORDER BY created_at DESC"
 	rows, err := s.db.QueryContext(context.Background(), query)
 	if err != nil {
 		return nil, err
@@ -42,9 +42,9 @@ func (s *PostgresStore) ListAuthClients() ([]map[string]interface{}, error) {
 
 	var clients []map[string]interface{}
 	for rows.Next() {
-		var name, clientID, status, allowedRoles, allowedEmails string
+		var name, clientID, status, allowedRoles, allowedEmails, redirectURI string
 		var createdAt time.Time
-		if err := rows.Scan(&name, &clientID, &status, &allowedRoles, &allowedEmails, &createdAt); err != nil {
+		if err := rows.Scan(&name, &clientID, &status, &allowedRoles, &allowedEmails, &createdAt, &redirectURI); err != nil {
 			continue
 		}
 
@@ -58,6 +58,7 @@ func (s *PostgresStore) ListAuthClients() ([]map[string]interface{}, error) {
 			"allowed_roles":  roles,
 			"allowed_emails": emails,
 			"created_at":     createdAt,
+			"redirect_uri":   redirectURI,
 		})
 	}
 	return clients, nil
@@ -72,10 +73,10 @@ func parseArray(pgArray string) []string {
 }
 
 // CreateAuthClient adds a new SSO auth client to the database.
-func (s *PostgresStore) CreateAuthClient(name, clientID, clientSecret, creatorEmail string, roles []string, emails []string) error {
+func (s *PostgresStore) CreateAuthClient(name, clientID, clientSecret, creatorEmail string, roles []string, emails []string, redirectURI string) error {
 	query := `
-		INSERT INTO auth_clients (name, client_id, client_secret, created_by, allowed_roles, allowed_emails)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO auth_clients (name, client_id, client_secret, created_by, allowed_roles, allowed_emails, redirect_uri)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 	`
 
 	formatPgArray := func(arr []string) string {
@@ -87,7 +88,7 @@ func (s *PostgresStore) CreateAuthClient(name, clientID, clientSecret, creatorEm
 
 	_, err := s.db.ExecContext(context.Background(), query,
 		name, clientID, clientSecret, creatorEmail,
-		formatPgArray(roles), formatPgArray(emails))
+		formatPgArray(roles), formatPgArray(emails), redirectURI)
 
 	return err
 }

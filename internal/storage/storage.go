@@ -2241,7 +2241,7 @@ func (s *Storage) ListAuthClients() ([]map[string]interface{}, error) {
 	return nil, fmt.Errorf("auth provider only supported with postgres storage")
 }
 
-func (s *Storage) CreateAuthClient(name, clientID, clientSecret, creatorEmail string, roles []string, emails []string) error {
+func (s *Storage) CreateAuthClient(name, clientID, clientSecret, creatorEmail string, roles []string, emails []string, redirectURI string) error {
 	return fmt.Errorf("auth provider only supported with postgres storage")
 }
 

@@ -2,7 +2,9 @@ package authprovider
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/url"
 	"os"
@@ -210,6 +212,67 @@ func (svc *AuthProviderService) getBaseURL(c *gin.Context) string {
 	return strings.TrimSuffix(baseURL, "/")
 }
 
+// isSafeRedirect validates that the redirect target is either a relative path
+// or belongs to an allowlisted domain (such as *.bezg.in or the baseURL origin).
+func (svc *AuthProviderService) isSafeRedirect(target string, c *gin.Context) bool {
+	if target == "" {
+		return true
+	}
+
+	// Disallow protocol-relative URLs (//evil.com) and backslashes (/\evil.com, \evil.com)
+	if strings.HasPrefix(target, "//") || strings.HasPrefix(target, "/\\") || strings.HasPrefix(target, "\\") {
+		return false
+	}
+
+	// Relative path starting with single '/'
+	if strings.HasPrefix(target, "/") && !strings.Contains(target, "://") {
+		return true
+	}
+
+	// Absolute URL - parse and validate origin
+	parsed, err := url.Parse(target)
+	if err != nil {
+		return false
+	}
+
+	// Must be http or https
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return false
+	}
+
+	targetHost := parsed.Hostname()
+	if targetHost == "" {
+		return false
+	}
+
+	// Check if targetHost matches current host or base URL host
+	currentHost := c.Request.Host
+	if strings.Contains(currentHost, ":") {
+		currentHost = strings.Split(currentHost, ":")[0]
+	}
+	if strings.EqualFold(targetHost, currentHost) {
+		return true
+	}
+
+	baseURLStr := svc.getBaseURL(c)
+	if baseParsed, err := url.Parse(baseURLStr); err == nil && baseParsed.Hostname() != "" {
+		if strings.EqualFold(targetHost, baseParsed.Hostname()) {
+			return true
+		}
+	}
+
+	// Check root domain match (e.g. *.bezg.in for SSO across subdomains)
+	hostParts := strings.Split(currentHost, ".")
+	if len(hostParts) >= 2 {
+		rootDomain := hostParts[len(hostParts)-2] + "." + hostParts[len(hostParts)-1]
+		if strings.EqualFold(targetHost, rootDomain) || strings.HasSuffix(strings.ToLower(targetHost), "."+strings.ToLower(rootDomain)) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // handleCheck validates Traefik forwardAuth requests.
 func (svc *AuthProviderService) handleCheck(c *gin.Context) {
 	var userID string
@@ -312,38 +375,52 @@ func (svc *AuthProviderService) handleCheck(c *gin.Context) {
 	// --- 4. Check per-service authorization (X-Forwarded-Host) ---
 	forwardedHost := c.GetHeader("X-Forwarded-Host")
 	if forwardedHost != "" {
+		if strings.Contains(forwardedHost, ":") {
+			parts := strings.Split(forwardedHost, ":")
+			forwardedHost = parts[0]
+		}
+
 		allowedRoles, allowedEmails, err := svc.store.GetAuthClientRolesAndEmails(forwardedHost)
-		if err == nil {
-			allowed := false
-
-			// Check roles array
-			if allowedRoles != "" {
-				roles := strings.Split(strings.Trim(allowedRoles, "{}"), ",")
-				for _, r := range roles {
-					if strings.TrimSpace(r) == role || strings.TrimSpace(r) == "*" {
-						allowed = true
-						break
-					}
-				}
-			}
-
-			// Check emails array
-			if !allowed && allowedEmails != "" {
-				emails := strings.Split(strings.Trim(allowedEmails, "{}"), ",")
-				for _, e := range emails {
-					if strings.TrimSpace(e) == email {
-						allowed = true
-						break
-					}
-				}
-			}
-
-			// If not allowed, reject!
-			if !allowed {
-				c.Redirect(http.StatusFound, svc.getBaseURL(c)+"/auth/provider/login?error=Bu+uygulamaya+erisim+yetkiniz+yok")
+		if err != nil {
+			// Fail closed: unknown service or DB error must never allow access
+			if errors.Is(err, sql.ErrNoRows) || strings.Contains(err.Error(), "no rows") {
+				c.Redirect(http.StatusFound, svc.getBaseURL(c)+"/auth/provider/login?error=Bilinmeyen+uygulama+veya+erisim+yetkiniz+yok")
 				c.Abort()
 				return
 			}
+			c.AbortWithStatus(http.StatusServiceUnavailable)
+			return
+		}
+
+		allowed := false
+
+		// Check roles array
+		if allowedRoles != "" {
+			roles := strings.Split(strings.Trim(allowedRoles, "{}"), ",")
+			for _, r := range roles {
+				if strings.TrimSpace(r) == role || strings.TrimSpace(r) == "*" {
+					allowed = true
+					break
+				}
+			}
+		}
+
+		// Check emails array
+		if !allowed && allowedEmails != "" {
+			emails := strings.Split(strings.Trim(allowedEmails, "{}"), ",")
+			for _, e := range emails {
+				if strings.TrimSpace(e) == email {
+					allowed = true
+					break
+				}
+			}
+		}
+
+		// If not allowed, reject!
+		if !allowed {
+			c.Redirect(http.StatusFound, svc.getBaseURL(c)+"/auth/provider/login?error=Bu+uygulamaya+erisim+yetkiniz+yok")
+			c.Abort()
+			return
 		}
 	}
 
@@ -357,6 +434,9 @@ func (svc *AuthProviderService) handleCheck(c *gin.Context) {
 // renderLogin redirects to the SSO login page in the frontend
 func (svc *AuthProviderService) renderLogin(c *gin.Context) {
 	redirect := c.Query("redirect")
+	if !svc.isSafeRedirect(redirect, c) {
+		redirect = "/"
+	}
 	errorMsg := c.Query("error")
 
 	loginURL := svc.getBaseURL(c) + "/sso-login?redirect=" + url.QueryEscape(redirect)
@@ -373,6 +453,9 @@ func (svc *AuthProviderService) handleUserLogin(c *gin.Context) {
 	password := c.PostForm("password")
 	redirect := c.PostForm("redirect")
 
+	if !svc.isSafeRedirect(redirect, c) {
+		redirect = "/"
+	}
 	if redirect == "" {
 		redirect = "/"
 	}
@@ -416,8 +499,11 @@ func (svc *AuthProviderService) handleUserLogin(c *gin.Context) {
 		cookieDomain = "." + hostParts[len(hostParts)-2] + "." + hostParts[len(hostParts)-1]
 	}
 
-	// Set cookie with dynamic domain
-	c.SetCookie("datum_session", tokenString, 86400*7, "/", cookieDomain, false, true)
+	// Set cookie with dynamic domain, Secure and SameSite=Lax
+	isPlainLocalHTTP := (host == "localhost" || host == "127.0.0.1") && c.GetHeader("X-Forwarded-Proto") == "http"
+	secure := !isPlainLocalHTTP
+	c.SetSameSite(http.SameSiteLaxMode)
+	c.SetCookie("datum_session", tokenString, 86400*7, "/", cookieDomain, secure, true)
 
 	c.Redirect(http.StatusFound, redirect)
 }
@@ -451,6 +537,7 @@ type createClientRequest struct {
 	Name          string   `json:"name" binding:"required"`
 	AllowedRoles  []string `json:"allowed_roles"`
 	AllowedEmails []string `json:"allowed_emails"`
+	RedirectURI   string   `json:"redirect_uri"`
 }
 
 func (svc *AuthProviderService) createClient(c *gin.Context) {
@@ -472,7 +559,7 @@ func (svc *AuthProviderService) createClient(c *gin.Context) {
 	clientID, _ := GenerateRandomID(16)
 	clientSecret, _ := GenerateRandomID(32)
 
-	err = svc.store.CreateAuthClient(req.Name, clientID, clientSecret, creatorEmail, req.AllowedRoles, req.AllowedEmails)
+	err = svc.store.CreateAuthClient(req.Name, clientID, clientSecret, creatorEmail, req.AllowedRoles, req.AllowedEmails, req.RedirectURI)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create client: " + err.Error()})
 		return
@@ -541,14 +628,26 @@ func (svc *AuthProviderService) handleOAuthAuthorize(c *gin.Context) {
 		return
 	}
 	clientExists := false
+	var registeredRedirectURI string
 	for _, cl := range clients {
 		if cl["client_id"] == clientID {
 			clientExists = true
+			if rURI, ok := cl["redirect_uri"].(string); ok {
+				registeredRedirectURI = rURI
+			}
 			break
 		}
 	}
 	if !clientExists {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized_client"})
+		return
+	}
+
+	if registeredRedirectURI == "" || redirectURI != registeredRedirectURI {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error":             "invalid_request",
+			"error_description": "invalid or mismatching redirect_uri",
+		})
 		return
 	}
 

@@ -2,6 +2,7 @@ package authprovider
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -39,8 +40,8 @@ func (m *MockProvider) ListAuthClients() ([]map[string]interface{}, error) {
 	return args.Get(0).([]map[string]interface{}), args.Error(1)
 }
 
-func (m *MockProvider) CreateAuthClient(name, clientID, clientSecret, creatorEmail string, roles []string, emails []string) error {
-	args := m.Called(name, clientID, clientSecret, creatorEmail, roles, emails)
+func (m *MockProvider) CreateAuthClient(name, clientID, clientSecret, creatorEmail string, roles []string, emails []string, redirectURI string) error {
+	args := m.Called(name, clientID, clientSecret, creatorEmail, roles, emails, redirectURI)
 	return args.Error(0)
 }
 
@@ -138,7 +139,7 @@ func TestCreateClient(t *testing.T) {
 	mockUser := &storage.User{ID: "admin_user_id", Email: "admin@example.com", Role: "admin"}
 	mockStore.On("GetUserByID", "admin_user_id").Return(mockUser, nil)
 	var nilSlice []string
-	mockStore.On("CreateAuthClient", "new_app", mock.AnythingOfType("string"), mock.AnythingOfType("string"), "admin@example.com", []string{"admin"}, nilSlice).Return(nil)
+	mockStore.On("CreateAuthClient", "new_app", mock.AnythingOfType("string"), mock.AnythingOfType("string"), "admin@example.com", []string{"admin"}, nilSlice, "").Return(nil)
 
 	body := `{"name": "new_app", "allowed_roles": ["admin"]}`
 	req, _ := http.NewRequest("POST", "/auth/provider/clients", bytes.NewBufferString(body))
@@ -422,7 +423,7 @@ func TestHandleOAuthAuthorize_NoSession(t *testing.T) {
 	r := setupTestRouter(svc)
 
 	expectedClients := []map[string]interface{}{
-		{"name": "app1", "client_id": "client123"},
+		{"name": "app1", "client_id": "client123", "redirect_uri": "http://example.com/callback"},
 	}
 	mockStore.On("ListAuthClients").Return(expectedClients, nil)
 
@@ -442,7 +443,7 @@ func TestHandleOAuthAuthorize_WithSession(t *testing.T) {
 	r := setupTestRouter(svc)
 
 	expectedClients := []map[string]interface{}{
-		{"name": "app1", "client_id": "client123"},
+		{"name": "app1", "client_id": "client123", "redirect_uri": "http://example.com/callback"},
 	}
 	mockStore.On("ListAuthClients").Return(expectedClients, nil)
 
@@ -536,4 +537,149 @@ func TestHandleOAuthUserinfo_Success(t *testing.T) {
 	assert.Equal(t, "user123", resp["sub"])
 	assert.Equal(t, "user@example.com", resp["email"])
 	assert.Equal(t, "user", resp["name"]) // display name falls back to email local part
+}
+
+func TestHandleCheck_FailClosed_UnknownHost(t *testing.T) {
+	mockStore := new(MockProvider)
+	svc := New([]byte("secret"), mockStore)
+	r := setupTestRouter(svc)
+
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"user_id": "probe_user",
+		"email":   "probe@example.com",
+		"role":    "user",
+	})
+	tokenString, _ := token.SignedString([]byte("secret"))
+
+	// Unknown host in auth_clients returns sql.ErrNoRows
+	mockStore.On("GetAuthClientRolesAndEmails", "evil.example.com").Return("", "", sql.ErrNoRows).Once()
+
+	req, _ := http.NewRequest("GET", "/auth/provider/check", nil)
+	req.Header.Set("X-Forwarded-Host", "evil.example.com")
+	req.Header.Set("Authorization", "Bearer "+tokenString)
+	w := httptest.NewRecorder()
+
+	r.ServeHTTP(w, req)
+
+	// Must fail-closed and redirect to login, NOT return 200 OK
+	assert.Equal(t, http.StatusFound, w.Code)
+	assert.Contains(t, w.Header().Get("Location"), "login?error=Bilinmeyen+uygulama+veya+erisim+yetkiniz+yok")
+}
+
+func TestHandleCheck_FailClosed_DBError(t *testing.T) {
+	mockStore := new(MockProvider)
+	svc := New([]byte("secret"), mockStore)
+	r := setupTestRouter(svc)
+
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"user_id": "probe_user",
+		"email":   "probe@example.com",
+		"role":    "user",
+	})
+	tokenString, _ := token.SignedString([]byte("secret"))
+
+	// DB failure returns generic error
+	mockStore.On("GetAuthClientRolesAndEmails", "search.bezg.in").Return("", "", errors.New("db connection timeout")).Once()
+
+	req, _ := http.NewRequest("GET", "/auth/provider/check", nil)
+	req.Header.Set("X-Forwarded-Host", "search.bezg.in")
+	req.Header.Set("Authorization", "Bearer "+tokenString)
+	w := httptest.NewRecorder()
+
+	r.ServeHTTP(w, req)
+
+	// Must fail-closed with 503, NOT return 200 OK
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+}
+
+func TestHandleOAuthAuthorize_RedirectURIMismatch(t *testing.T) {
+	mockStore := new(MockProvider)
+	svc := New([]byte("this-is-a-very-long-secret-key-that-is-at-least-32-bytes-long"), mockStore)
+	r := setupTestRouter(svc)
+
+	expectedClients := []map[string]interface{}{
+		{
+			"name":         "litellm",
+			"client_id":    "client_litellm",
+			"redirect_uri": "https://llm.bezg.in/sso/callback",
+		},
+	}
+	mockStore.On("ListAuthClients").Return(expectedClients, nil)
+
+	// Attacker tries to steal code via unvalidated redirect_uri
+	req, _ := http.NewRequest("GET", "/auth/provider/oauth/authorize?client_id=client_litellm&redirect_uri=https://evil.example.com/steal&response_type=code&state=x", nil)
+	w := httptest.NewRecorder()
+
+	r.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	var resp map[string]interface{}
+	err := json.Unmarshal(w.Body.Bytes(), &resp)
+	assert.NoError(t, err)
+	assert.Equal(t, "invalid_request", resp["error"])
+	assert.Contains(t, resp["error_description"], "redirect_uri")
+}
+
+func TestRenderLogin_OpenRedirectSanitization(t *testing.T) {
+	mockStore := new(MockProvider)
+	svc := New([]byte("this-is-a-very-long-secret-key-that-is-at-least-32-bytes-long"), mockStore)
+	r := setupTestRouter(svc)
+
+	// 1. External open redirect
+	req1, _ := http.NewRequest("GET", "/auth/provider/login?redirect=https://evil.example.com", nil)
+	w1 := httptest.NewRecorder()
+	r.ServeHTTP(w1, req1)
+	assert.Equal(t, http.StatusFound, w1.Code)
+	// Must sanitize to /
+	assert.Contains(t, w1.Header().Get("Location"), "/sso-login?redirect=%2F")
+
+	// 2. Protocol-relative open redirect
+	req2, _ := http.NewRequest("GET", "/auth/provider/login?redirect=//evil.example.com", nil)
+	w2 := httptest.NewRecorder()
+	r.ServeHTTP(w2, req2)
+	assert.Equal(t, http.StatusFound, w2.Code)
+	assert.Contains(t, w2.Header().Get("Location"), "/sso-login?redirect=%2F")
+
+	// 3. Valid same-origin relative redirect
+	req3, _ := http.NewRequest("GET", "/auth/provider/login?redirect=/dashboard", nil)
+	w3 := httptest.NewRecorder()
+	r.ServeHTTP(w3, req3)
+	assert.Equal(t, http.StatusFound, w3.Code)
+	assert.Contains(t, w3.Header().Get("Location"), "/sso-login?redirect=%2Fdashboard")
+}
+
+func TestHandleUserLogin_SecurityFlags(t *testing.T) {
+	mockStore := new(MockProvider)
+	svc := New([]byte("this-is-a-very-long-secret-key-that-is-at-least-32-bytes-long"), mockStore)
+	r := setupTestRouter(svc)
+
+	hashedPassword, _ := auth.HashPassword("correctpassword")
+	mockUser := &storage.User{
+		ID:           "user_1",
+		Email:        "user@example.com",
+		Role:         "user",
+		PasswordHash: hashedPassword,
+		Status:       "active",
+	}
+	mockStore.On("GetUserByEmail", "user@example.com").Return(mockUser, nil)
+
+	body := "email=user@example.com&password=correctpassword&redirect=https://evil.example.com"
+	req, _ := http.NewRequest("POST", "/auth/provider/login", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Host = "datum.bezg.in"
+	w := httptest.NewRecorder()
+
+	r.ServeHTTP(w, req)
+
+	// Redirect should be sanitized to /
+	assert.Equal(t, http.StatusFound, w.Code)
+	assert.Equal(t, "/", w.Header().Get("Location"))
+
+	// Set-Cookie must contain SameSite=Lax, Secure and HttpOnly
+	cookieHeader := w.Header().Get("Set-Cookie")
+	assert.Contains(t, cookieHeader, "datum_session=")
+	assert.Contains(t, cookieHeader, "SameSite=Lax")
+	assert.Contains(t, cookieHeader, "HttpOnly")
+	assert.Contains(t, cookieHeader, "Secure")
 }
